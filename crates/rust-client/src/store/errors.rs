@@ -60,6 +60,10 @@ pub enum StoreError {
     AccountStorageIndexNotFound(usize),
     #[error("block header for block {0} not found")]
     BlockHeaderNotFound(BlockNumber),
+    #[error(
+        "block {0} is not yet covered by the local partial MMR (forest currently tracks {1} blocks)"
+    )]
+    BlockNotInPartialMmr(BlockNumber, usize),
     #[error("partial blockchain node at index {0} not found")]
     PartialBlockchainNodeNotFound(u64),
     #[error("failed to deserialize data from the store")]

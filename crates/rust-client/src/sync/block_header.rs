@@ -163,14 +163,22 @@ impl<AUTH> Client<AUTH> {
 /// - `merkle_path`: Original merkle path.
 /// - `block_num`: The block number for which the path is computed.
 /// - `forest`: The target size of the forest.
+///
+/// # Errors
+/// Returns [`StoreError::BlockNotInPartialMmr`] if `forest` does not yet cover `block_num`.
+/// This can legitimately happen if the caller's view of the current sync height (used to guard
+/// the call) was read from a different, possibly staler, source than `forest` itself - e.g. the
+/// in-memory partial MMR cache and the store's sync-height record are updated by separate calls,
+/// not atomically together.
 pub(crate) fn adjust_merkle_path_for_forest(
     merkle_path: &MerklePath,
     block_num: BlockNumber,
     forest: Forest,
-) -> Vec<(InOrderIndex, Word)> {
+) -> Result<Vec<(InOrderIndex, Word)>, StoreError> {
     let expected_path_len = forest
         .leaf_to_corresponding_tree(block_num.as_usize())
-        .expect("forest includes block number") as usize;
+        .ok_or(StoreError::BlockNotInPartialMmr(block_num, forest.num_leaves()))?
+        as usize;
 
     let mut idx = InOrderIndex::from_leaf_pos(block_num.as_usize());
     let mut path_nodes = Vec::with_capacity(expected_path_len);
@@ -180,7 +188,7 @@ pub(crate) fn adjust_merkle_path_for_forest(
         idx = idx.parent();
     }
 
-    path_nodes
+    Ok(path_nodes)
 }
 
 /// Adjusts a Merkle path for the given forest, then calls [`PartialMmr::track`] to verify
@@ -192,7 +200,7 @@ pub(crate) fn track_block_in_mmr(
     block_commitment: Word,
     mmr_path: &MerklePath,
 ) -> Result<Vec<(InOrderIndex, Word)>, ClientError> {
-    let path_nodes = adjust_merkle_path_for_forest(mmr_path, block_num, partial_mmr.forest());
+    let path_nodes = adjust_merkle_path_for_forest(mmr_path, block_num, partial_mmr.forest())?;
     let adjusted_path = MerklePath::new(path_nodes.iter().map(|(_, n)| *n).collect());
 
     partial_mmr
@@ -241,6 +249,7 @@ mod tests {
     use miden_protocol::{Felt, Word};
 
     use super::{adjust_merkle_path_for_forest, authenticated_block_nodes};
+    use crate::store::StoreError;
 
     fn word(n: u64) -> Word {
         Word::new([
@@ -252,13 +261,27 @@ mod tests {
     }
 
     #[test]
+    fn adjust_merkle_path_errors_when_block_not_in_forest() {
+        // A malformed/stale caller state (e.g. a cached partial MMR that hasn't caught up with
+        // the block number a different code path believes is already synced) must surface a
+        // proper error here instead of panicking.
+        let forest = Forest::new(5).expect("valid forest");
+        let block_num = BlockNumber::from(5u32); // one past the forest's last covered leaf (4)
+        let path = MerklePath::new(vec![word(1), word(2), word(3)]);
+
+        let result = adjust_merkle_path_for_forest(&path, block_num, forest);
+        assert!(matches!(result, Err(StoreError::BlockNotInPartialMmr(_, _))));
+    }
+
+    #[test]
     fn adjust_merkle_path_truncates_to_forest_bounds() {
         let forest = Forest::new(5).expect("valid forest");
         // Forest 5 <=> block 4 is rightmost leaf
         let block_num = BlockNumber::from(4u32);
         let path = MerklePath::new(vec![word(1), word(2), word(3)]);
 
-        let adjusted = adjust_merkle_path_for_forest(&path, block_num, forest);
+        let adjusted = adjust_merkle_path_for_forest(&path, block_num, forest)
+            .expect("forest should cover block_num");
         // Block 4 conforms a single leaf tree so it should be empty
         assert!(adjusted.is_empty());
     }
@@ -278,8 +301,8 @@ mod tests {
         let block_num = BlockNumber::from(u32::try_from(leaf_pos).unwrap());
 
         let proof = mmr.open_at(leaf_pos, large_forest).expect("valid proof");
-        let adjusted_nodes =
-            adjust_merkle_path_for_forest(proof.merkle_path(), block_num, small_forest);
+        let adjusted_nodes = adjust_merkle_path_for_forest(proof.merkle_path(), block_num, small_forest)
+            .expect("forest should cover block_num");
         let adjusted_path = MerklePath::new(adjusted_nodes.iter().map(|(_, n)| *n).collect());
 
         let peaks = mmr.peaks_at(small_forest).unwrap();
@@ -300,7 +323,8 @@ mod tests {
         let nodes = vec![word(10), word(11), word(12), word(13)];
         let path = MerklePath::new(nodes.clone());
 
-        let adjusted = adjust_merkle_path_for_forest(&path, block_num, forest);
+        let adjusted = adjust_merkle_path_for_forest(&path, block_num, forest)
+            .expect("forest should cover block_num");
 
         assert_eq!(adjusted.len(), 2);
         assert_eq!(adjusted[0].1, nodes[0]);
@@ -349,7 +373,8 @@ mod tests {
             proof.merkle_path(),
             BlockNumber::from(u32::try_from(leaf_pos).unwrap()),
             small_forest,
-        );
+        )
+        .expect("forest should cover block_num");
         assert_eq!(adjusted.len(), expected_depth);
     }
 
