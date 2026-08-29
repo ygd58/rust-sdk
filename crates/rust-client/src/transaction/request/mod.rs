@@ -275,7 +275,7 @@ impl TransactionRequest {
 
             if authenticated_note_record.is_consumed() {
                 return Err(TransactionRequestError::InputNoteAlreadyConsumed(
-                    authenticated_note_id,
+                    authenticated_note_record.details_commitment(),
                 ));
             }
 
@@ -531,7 +531,7 @@ pub enum TransactionRequestError {
     )]
     InputNoteNotAuthenticated(NoteId),
     #[error("note {0} has already been consumed")]
-    InputNoteAlreadyConsumed(NoteId),
+    InputNoteAlreadyConsumed(NoteDetailsCommitment),
     #[error(
         "output note declares sender {actual} but the transaction is executed by account {expected}"
     )]

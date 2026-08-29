@@ -482,3 +482,53 @@ impl From<InputNoteRecord> for NoteDetails {
         value.details
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use miden_protocol::block::BlockNumber;
+    use miden_protocol::note::{NoteAssets, NoteRecipient, NoteStorage};
+    use miden_protocol::{Felt, Word, ZERO};
+    use miden_standards::note::StandardNote;
+
+    use super::{InputNoteRecord, NoteAttachments, NoteDetails};
+    use crate::store::input_note_states::ConsumedExternalNoteState;
+
+    fn note_details(seed: u64) -> NoteDetails {
+        let serial_number: Word = [Felt::new_unchecked(seed), ZERO, ZERO, ZERO].into();
+        let recipient = NoteRecipient::new(
+            serial_number,
+            StandardNote::SWAP.script(),
+            NoteStorage::new(vec![]).unwrap(),
+        );
+        NoteDetails::new(NoteAssets::new(vec![]).unwrap(), recipient)
+    }
+
+    /// A note consumed by someone other than this client, discovered without the client ever
+    /// having imported full note details (e.g. one only ever tracked by its details commitment).
+    /// `id()`'s own doc comment names this exact case as one where it returns `None`.
+    ///
+    /// This is the shape that made `prepare_transaction`'s `InputNoteAlreadyConsumed` check
+    /// panic on `note.id().expect(...)` before that call was changed to use
+    /// `details_commitment()` instead (a regression of a previously fixed bug -- see
+    /// `transaction::mod::tests` for the corresponding check on the `prepare_transaction` side).
+    #[test]
+    fn consumed_external_note_without_metadata_has_no_id_but_has_a_details_commitment() {
+        let state = ConsumedExternalNoteState {
+            nullifier_block_height: BlockNumber::from(0u32),
+            consumer_account: None,
+            consumed_tx_order: None,
+            metadata: None,
+        };
+        let note =
+            InputNoteRecord::new(note_details(1), NoteAttachments::empty(), None, state.into());
+
+        assert!(note.is_consumed(), "ConsumedExternal notes are always consumed");
+        assert_eq!(
+            note.id(),
+            None,
+            "a ConsumedExternal note with no metadata has no NoteId, per id()'s own doc comment"
+        );
+        // details_commitment() has no such precondition and must still succeed, unlike id().
+        let _ = note.details_commitment();
+    }
+}
