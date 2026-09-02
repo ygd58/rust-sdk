@@ -65,7 +65,9 @@ impl SqliteStore {
     pub(crate) fn get_tracked_block_headers(
         conn: &mut Connection,
     ) -> Result<Vec<BlockHeader>, StoreError> {
-        const QUERY: &str = "SELECT block_num, header, has_client_notes FROM block_headers WHERE has_client_notes=true";
+        // `idx_block_headers_has_notes` is declared `WHERE has_client_notes = 1`, and SQLite
+        // matches a partial index only when the predicate is spelled the same way.
+        const QUERY: &str = "SELECT block_num, header, has_client_notes FROM block_headers WHERE has_client_notes=1";
         conn.prepare(QUERY)
             .into_store_error()?
             .query_map(params![], parse_block_headers_columns)
@@ -81,7 +83,7 @@ impl SqliteStore {
     pub(crate) fn get_tracked_block_header_numbers(
         conn: &mut Connection,
     ) -> Result<BTreeSet<usize>, StoreError> {
-        const QUERY: &str = "SELECT block_num FROM block_headers WHERE has_client_notes=true";
+        const QUERY: &str = "SELECT block_num FROM block_headers WHERE has_client_notes=1";
         conn.prepare(QUERY)
             .into_store_error()?
             .query_map(params![], |row| row.get::<_, u32>(0))
@@ -368,14 +370,14 @@ fn parse_partial_blockchain_nodes(
 ) -> Result<(InOrderIndex, Word), StoreError> {
     let raw_id = serialized_partial_blockchain_node_parts.id;
     let id = InOrderIndex::new(
-        NonZeroUsize::new(usize::try_from(raw_id).expect("id is u64, should not fail")).ok_or_else(
-            || {
-                StoreError::ParsingError(format!(
-                    "partial_blockchain_nodes.id must be non-zero (0 is never a valid \
-                     InOrderIndex), got {raw_id}"
-                ))
-            },
-        )?,
+        NonZeroUsize::new(usize::try_from(raw_id).expect("id is u64, should not fail"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "partial_blockchain_nodes.id was 0, which this client's own write path \
+                     never produces (InOrderIndex is always non-zero, e.g. from_leaf_pos's \
+                     minimum output is 1) - this indicates local database corruption"
+                )
+            }),
     );
     let node: Word = Word::read_from_bytes(&serialized_partial_blockchain_node_parts.node)?;
     Ok((id, node))
@@ -390,7 +392,7 @@ pub(crate) fn set_block_header_has_client_notes(
     const QUERY: &str = "\
         UPDATE block_headers
         SET has_client_notes=?
-        WHERE block_num=? AND has_client_notes=FALSE;";
+        WHERE block_num=? AND has_client_notes=0;";
     tx.execute(QUERY, params![has_client_notes, block_num]).into_store_error()?;
     Ok(())
 }
@@ -411,22 +413,18 @@ mod test {
     use rusqlite::params;
 
     use crate::SqliteStore;
-    use crate::tests::create_test_store;
 
+    /// `id == 0` never comes from this client's own write path (`InOrderIndex` is always
+    /// non-zero), so it can only mean local database corruption - this documents that
+    /// `parse_partial_blockchain_nodes` intentionally traps on it rather than continuing with a
+    /// nonsensical index.
     #[test]
-    fn parse_partial_blockchain_nodes_rejects_zero_id_instead_of_panicking() {
-        // id=0 is never a valid InOrderIndex (its constructor requires NonZeroUsize, and
-        // from_leaf_pos's minimum output is 1), so a row with id=0 can only come from a
-        // corrupted or externally-tampered-with local database. This must surface as a
-        // StoreError, not panic the client.
-        let parts = super::SerializedPartialBlockchainNodeParts {
-            id: 0,
-            node: Word::default().to_bytes(),
-        };
-
-        let result = super::parse_partial_blockchain_nodes(&parts);
-        assert!(matches!(result, Err(miden_client::store::StoreError::ParsingError(_))));
+    #[should_panic(expected = "partial_blockchain_nodes.id was 0")]
+    fn parse_partial_blockchain_nodes_traps_on_zero_id() {
+        let parts = super::SerializedPartialBlockchainNodeParts { id: 0, node: Word::default().to_bytes() };
+        let _ = super::parse_partial_blockchain_nodes(&parts);
     }
+    use crate::tests::create_test_store;
 
     async fn insert_dummy_block_headers(store: &mut SqliteStore) -> Vec<BlockHeader> {
         let block_headers: Vec<BlockHeader> = (0..5)
